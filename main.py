@@ -26,9 +26,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_ID", ""))}  # super admin(lar)
 DB_PATH = os.getenv("DB_PATH", "shop.db")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip()  # bo'sh = avtomatik
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()  # bo'sh = avtomatik
 TZ_OFFSET = int(os.getenv("TZ_OFFSET", "5"))  # Toshkent = UTC+5
 
 # ============================ UMUMIY ============================
@@ -417,53 +417,132 @@ class AIError(Exception):
     pass
 
 
-async def _post(url, headers, body):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as s:
-        async with s.post(url, headers=headers, json=body) as r:
+async def _http(method, url, headers, body=None):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40)) as sess:
+        async with sess.request(method, url, headers=headers, json=body) as r:
             txt = await r.text()
             if r.status >= 400:
                 raise AIError(f"HTTP {r.status}: {txt[:200]}")
             return json.loads(txt)
 
 
+def err_text(e) -> str:
+    return f"{type(e).__name__} {e}".strip()
+
+
+def rank_groq(ids):
+    bad = ("whisper", "guard", "tts", "orpheus", "playai", "distil", "compound", "embed", "safeguard")
+    ids = [i for i in ids if not any(x in i.lower() for x in bad)]
+
+    def score(i):
+        l = i.lower()
+        if "llama-3.3-70b" in l:
+            return 100
+        if "gpt-oss-120b" in l:
+            return 90
+        if "llama-4" in l:
+            return 80
+        if "70b" in l or "120b" in l:
+            return 70
+        if "qwen" in l:
+            return 50
+        if "gpt-oss-20b" in l:
+            return 40
+        if "8b" in l:
+            return 30
+        return 0
+    return sorted(ids, key=lambda i: -score(i))
+
+
+def rank_gemini(models):
+    out = []
+    for m in models:
+        name = m.get("name", "").replace("models/", "")
+        low = name.lower()
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        if not low.startswith("gemini") or "flash" not in low:
+            continue
+        if any(x in low for x in ("lite", "image", "tts", "live", "audio", "embed", "robotics", "computer", "learnlm")):
+            continue
+        v = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+        out.append((any(x in low for x in ("preview", "exp")), -(float(v.group(1)) if v else 0), name))
+    out.sort()
+    return [n for _, _, n in out]
+
+
+ai_models = {}  # qaysi model ishlatilgani (/ai_test uchun)
+
+
+async def groq_models():
+    if "groq" not in ai_models_cache:
+        try:
+            data = await _http("GET", "https://api.groq.com/openai/v1/models",
+                               {"Authorization": f"Bearer {GROQ_API_KEY}"})
+            ai_models_cache["groq"] = rank_groq([m["id"] for m in data.get("data", []) if m.get("active", True)])[:4]
+        except Exception as e:
+            logging.warning("Groq modellar ro'yxati olinmadi: %s", err_text(e))
+            return [GROQ_MODEL] if GROQ_MODEL else ["llama-3.3-70b-versatile"]
+    return ([GROQ_MODEL] if GROQ_MODEL else []) + ai_models_cache["groq"]
+
+
+async def gemini_models():
+    if "gemini" not in ai_models_cache:
+        try:
+            data = await _http("GET", "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key="
+                               + GEMINI_API_KEY, {})
+            ai_models_cache["gemini"] = rank_gemini(data.get("models", []))[:3]
+        except Exception as e:
+            logging.warning("Gemini modellar ro'yxati olinmadi: %s", err_text(e))
+            ai_models_cache["gemini"] = []
+    out = ([GEMINI_MODEL] if GEMINI_MODEL else []) + ai_models_cache["gemini"] + ["gemini-flash-latest"]
+    return list(dict.fromkeys(out))
+
+
+ai_models_cache = {}
+
+
 async def call_groq(system, user, as_json):
     last = None
-    for model in dict.fromkeys([GROQ_MODEL, "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]):
-        body = {"model": model, "temperature": 0.2,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        if as_json:
-            body["response_format"] = {"type": "json_object"}
-        try:
-            data = await _post("https://api.groq.com/openai/v1/chat/completions",
-                               {"Authorization": f"Bearer {GROQ_API_KEY}"}, body)
-            return data["choices"][0]["message"]["content"]
-        except AIError as e:
-            last = e
-            if "HTTP 400" in str(e) or "HTTP 404" in str(e):
-                continue
-            raise
-    raise last
+    for model in await groq_models():
+        for use_json in ([True, False] if as_json else [False]):
+            body = {"model": model, "temperature": 0.2,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+            if use_json:
+                body["response_format"] = {"type": "json_object"}
+            try:
+                data = await _http("POST", "https://api.groq.com/openai/v1/chat/completions",
+                                   {"Authorization": f"Bearer {GROQ_API_KEY}"}, body)
+                ai_models["Groq"] = model
+                return data["choices"][0]["message"]["content"]
+            except AIError as e:
+                last = e
+                if "HTTP 40" not in str(e) and "HTTP 429" not in str(e):
+                    raise
+    raise last or AIError("model topilmadi")
 
 
 async def call_gemini(system, user, as_json):
     last = None
-    for model in dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]):
+    for model in await gemini_models():
         gen = {"temperature": 0.2}
         if as_json:
             gen["responseMimeType"] = "application/json"
+        if "2.5" in model and "pro" not in model:
+            gen["thinkingConfig"] = {"thinkingBudget": 0}
         body = {"system_instruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": gen}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
-            data = await _post(url, {}, body)
+            data = await _http("POST", url, {}, body)
             parts = data["candidates"][0]["content"]["parts"]
+            ai_models["Gemini"] = model
             return "".join(p.get("text", "") for p in parts if not p.get("thought"))
         except AIError as e:
             last = e
-            if "HTTP 404" in str(e) or "HTTP 400" in str(e):
-                continue
-            raise
-    raise last
+            if "HTTP 40" not in str(e) and "HTTP 429" not in str(e):
+                raise
+    raise last or AIError("model topilmadi")
 
 
 def providers():
@@ -502,7 +581,7 @@ async def ai_json(system, user, validate=None):
                 return data
             errors.append(f"{name}: javob mos kelmadi")
         except Exception as e:
-            errors.append(f"{name}: {e}")
+            errors.append(f"{name}: {err_text(e)}")
     ai_last_error = "; ".join(errors)
     logging.warning("AI xato: %s", ai_last_error)
     return None
@@ -517,7 +596,7 @@ async def ai_text(system, user):
             if txt:
                 return txt
         except Exception as e:
-            errors.append(f"{name}: {e}")
+            errors.append(f"{name}: {err_text(e)}")
     ai_last_error = "; ".join(errors) or "javob bo'sh"
     logging.warning("AI xato: %s", ai_last_error)
     return None
@@ -861,9 +940,9 @@ async def ai_test(m: Message):
     for name, fn in providers():
         try:
             r = await fn("Qisqa javob ber.", "Salom deb yoz", False)
-            L.append(f"✅ {name} ishlayapti: {r.strip()[:40]}")
+            L.append(f"✅ {name} ishlayapti (model: {ai_models.get(name)}): {r.strip()[:40]}")
         except Exception as e:
-            L.append(f"❌ {name}: {e}")
+            L.append(f"❌ {name}: {err_text(e)}")
     await m.answer("\n".join(L))
 
 
