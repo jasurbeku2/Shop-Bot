@@ -1,6 +1,27 @@
+import logging
+import os
 import secrets
+
 import aiosqlite
-from config import DB_PATH
+
+import config
+
+DB_PATH = config.DB_PATH
+
+
+def _prepare_path():
+    """Baza papkasini yaratadi. Yozib bo'lmasa, vaqtincha lokal faylga o'tadi."""
+    global DB_PATH
+    folder = os.path.dirname(DB_PATH)
+    try:
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(DB_PATH, "a"):
+            pass
+    except OSError as e:
+        logging.warning("%s ochilmadi (%s). Vaqtincha shop.db ishlatiladi. "
+                        "Railway'da Volume ulang!", DB_PATH, e)
+        DB_PATH = "shop.db"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
@@ -47,6 +68,7 @@ CREATE TABLE IF NOT EXISTS settings(
 
 
 async def init():
+    _prepare_path()
     async with aiosqlite.connect(DB_PATH) as d:
         await d.executescript(SCHEMA)
         await d.commit()
