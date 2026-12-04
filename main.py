@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart, StateFilter
@@ -9,6 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
+import ai
 import db
 from config import ADMIN_ID, BOT_TOKEN, DB_PATH
 
@@ -235,7 +237,91 @@ async def export_db(m: Message):
     await m.answer_document(FSInputFile(DB_PATH), caption="Baza nusxasi")
 
 
-# ---------- sotuvchi: kod yoki nom bo'yicha qidirish ----------
+# ---------- sotuv: AI bilan ----------
+def floor_price(p, sold30: int) -> int:
+    """Eng past tavsiya narx. Tez ketadigan tovarga yumshoq, sekin ketadiganga qattiq."""
+    if sold30 >= 5:
+        pct = 0.05
+    elif sold30 == 0:
+        pct = 0.15
+    else:
+        pct = 0.10
+    return math.ceil(p["cost"] * (1 + pct) / 500) * 500
+
+
+async def propose(m: Message, role: str, p, qty: int, price):
+    if price is None:
+        price = p["price"]
+    if p["qty"] < qty:
+        await m.answer(f"❌ Omborda {p['qty']} ta qolgan, {qty} ta yetmaydi.")
+        return
+    if price < p["cost"]:
+        await m.answer("❌ Bu narxda zarar bo'ladi. Bunday narxda sotib bo'lmaydi.")
+        return
+    sold30 = await db.sold_last_days(p["id"], 30)
+    floor = floor_price(p, sold30)
+    ok = price >= floor
+
+    lines = [f"🏷 {p['name']} ({p['code']})", f"Soni: {qty} ta",
+             f"Narx: {money(price)} (1 dona)"]
+    if price != p["price"]:
+        lines.append(f"Ro'yxat narxi: {money(p['price'])}")
+    if sold30 >= 5:
+        lines.append(f"🔥 Tez ketyapti (30 kunda {sold30} ta)")
+    elif sold30 == 0:
+        lines.append("🐢 Oxirgi 30 kunda sotilmagan")
+    if role == "admin":
+        lines.append(f"Kelish narxi: {money(p['cost'])}")
+        lines.append(f"Foyda: {money((price - p['cost']) * qty)}")
+    lines.append("")
+    if ok:
+        lines.append("✅ Bu narxda berish mumkin.")
+    else:
+        lines.append(f"⚠️ Narx past. Tavsiya etilgan eng past narx: {money(floor)}")
+
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Sotish" if ok else "⚠️ Baribir sotish",
+             callback_data=f"sell:{p['id']}:{qty}:{price}")
+    b.button(text="❌ Bekor", callback_data="sellno")
+    b.adjust(2)
+    await m.answer("\n".join(lines), reply_markup=b.as_markup())
+
+
+@dp.callback_query(F.data == "sellno")
+async def sell_no(c: CallbackQuery):
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.answer("Bekor qilindi")
+
+
+@dp.callback_query(F.data.startswith("sell:"))
+async def sell_yes(c: CallbackQuery, bot: Bot):
+    role = await role_of(c.from_user.id)
+    if role not in ("admin", "seller"):
+        await c.answer()
+        return
+    _, pid, qty, price = c.data.split(":")
+    pid, qty, price = int(pid), int(qty), int(price)
+    p = await db.get_product(pid)
+    if not p or not await db.record_sale(pid, qty, price, c.from_user.id):
+        await c.message.edit_reply_markup(reply_markup=None)
+        await c.message.answer("❌ Qoldiq yetmadi, sotilmadi.")
+        await c.answer()
+        return
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.message.answer(
+        f"✅ Sotildi: {p['name']} x{qty} = {money(price * qty)}")
+    await c.answer()
+    if role != "admin" and ADMIN_ID:  # adminga xabar
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"📢 {c.from_user.full_name} sotdi: {p['name']} x{qty}\n"
+                f"Narx: {money(price)} | Foyda: {money((price - p['cost']) * qty)}\n"
+                f"Qoldiq: {p['qty'] - qty} ta")
+        except Exception:
+            pass
+
+
 @dp.message(F.text, StateFilter(default_state))
 async def lookup(m: Message):
     role = await role_of(m.from_user.id)
@@ -246,6 +332,18 @@ async def lookup(m: Message):
     if p:
         await m.answer(product_text(p, role))
         return
+    if ai.enabled() and role in ("admin", "seller"):
+        data = await ai.parse_request(m.text, await db.list_products())
+        if data and data.get("intent") == "sale" and data.get("code"):
+            p = await db.get_product_by_code(str(data["code"]))
+            if p:
+                try:
+                    qty = max(1, int(data.get("qty") or 1))
+                    price = int(data["price"]) if data.get("price") else None
+                except (TypeError, ValueError):
+                    qty, price = 1, None
+                await propose(m, role, p, qty, price)
+                return
     found = await db.search_products(m.text)
     if not found:
         await m.answer("Topilmadi. Tovar kodi yoki nomini yozing.")
