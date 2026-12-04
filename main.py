@@ -12,7 +12,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 import ai
 import db
-from config import ADMIN_ID, BOT_TOKEN, DB_PATH
+from config import ADMIN_ID, BOT_TOKEN
 
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -234,7 +234,7 @@ async def code_make(c: CallbackQuery):
 async def export_db(m: Message):
     if await role_of(m.from_user.id) != "admin":
         return
-    await m.answer_document(FSInputFile(DB_PATH), caption="Baza nusxasi")
+    await m.answer_document(FSInputFile(db.DB_PATH), caption="Baza nusxasi")
 
 
 # ---------- sotuv: AI bilan ----------
