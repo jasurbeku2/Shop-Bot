@@ -127,3 +127,32 @@ async def search_products(text):
 
 async def list_products():
     return await _all("SELECT * FROM products ORDER BY name")
+
+
+# ---- sotuv ----
+async def record_sale(pid, qty, price, seller_id):
+    """Qoldiqni kamaytiradi va sotuvni yozadi. Qoldiq yetmasa False."""
+    async with aiosqlite.connect(DB_PATH) as d:
+        cur = await d.execute(
+            "UPDATE products SET qty=qty-? WHERE id=? AND qty>=?",
+            (qty, pid, qty))
+        if cur.rowcount == 0:
+            return False
+        await d.execute(
+            "INSERT INTO sales(product_id,qty,cost,price,seller_id) "
+            "SELECT id,?,cost,?,? FROM products WHERE id=?",
+            (qty, price, seller_id, pid))
+        await d.commit()
+        return True
+
+
+async def get_product(pid):
+    return await _one("SELECT * FROM products WHERE id=?", (pid,))
+
+
+async def sold_last_days(pid, days):
+    row = await _one(
+        "SELECT COALESCE(SUM(qty),0) AS n FROM sales "
+        "WHERE product_id=? AND created_at >= datetime('now', ?)",
+        (pid, f"-{days} days"))
+    return row["n"]
